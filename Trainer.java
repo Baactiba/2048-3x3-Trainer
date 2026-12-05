@@ -924,6 +924,23 @@ class Tile extends Obj
 				g.drawString(info2.get(x), 400, -45 + 15 * x);
 			}
 		}
+		ArrayList<String> poolInfo2 = new ArrayList<>(Input.poolInfo);
+		if (disp && !poolInfo2.isEmpty()) {
+			int d = (int) Toolkit.getDefaultToolkit().getScreenSize().getWidth() / 12;
+			int boardBottom = (int) (3.5 * d) + 7;
+			int canvasH = (Window.frame != null && Window.frame.getContentPane().getHeight() > 0)
+					? Window.frame.getContentPane().getHeight()
+					: (int) (Toolkit.getDefaultToolkit().getScreenSize().getHeight() / 1.7);
+			int avail = canvasH - boardBottom;
+			int fontSize = avail < 62 ? 14 : 16;
+			int lineStep = avail < 62 ? 15 : 18;
+			int startY = boardBottom + (avail < 62 ? 16 : 20);
+			g.setFont(new Font(Font.MONOSPACED, Font.BOLD, fontSize));
+			g.setColor(Color.BLACK);
+			for (int x = 0; x < poolInfo2.size(); x++) {
+				g.drawString(poolInfo2.get(x), 25, startY + lineStep * x);
+			}
+		}
 	}
 	void unRender(Graphics g)
 	{
@@ -942,6 +959,7 @@ class Input extends KeyAdapter
 	static boolean playing6561 = false;
 	static boolean displayingInfo = false;
 	static ArrayList<String> info = new ArrayList<>();
+	static ArrayList<String> poolInfo = new ArrayList<>();
     static double spawnRate = 0.1;
 	static double[] colorThreshold = new double[] {1 - 0.00000000000001, 0.995, 0.97};
 	Handler handler;
@@ -1381,6 +1399,7 @@ class Input extends KeyAdapter
 									score = grade(namer(spaceO), 0);
 									if (score < 1.1)
 										Obj.addMistake(new Mistake(namer(spaceO), key, score));
+									BoardPoolManager.onHumanMove(spaceO, score);
 									Obj.setX(space.left());
 									Obj.setBorderColor(score);
 								}
@@ -1389,6 +1408,7 @@ class Input extends KeyAdapter
 									score = grade(namer(spaceO), 1);
 									if (score < 1.1)
 										Obj.addMistake(new Mistake(namer(spaceO), key, score));
+									BoardPoolManager.onHumanMove(spaceO, score);
 									Obj.setX(space.up());
 									Obj.setBorderColor(score);
 								}
@@ -1397,6 +1417,7 @@ class Input extends KeyAdapter
 									score = grade(namer(spaceO), 2);
 									if (score < 1.1)
 										Obj.addMistake(new Mistake(namer(spaceO), key, score));
+									BoardPoolManager.onHumanMove(spaceO, score);
 									Obj.setX(space.right());
 									Obj.setBorderColor(score);
 								}
@@ -1405,6 +1426,7 @@ class Input extends KeyAdapter
 									score = grade(namer(spaceO), 3);
 									if (score < 1.1)
 										Obj.addMistake(new Mistake(namer(spaceO), key, score));
+									BoardPoolManager.onHumanMove(spaceO, score);
 									Obj.setX(space.down());
 									Obj.setBorderColor(score);
 								}
@@ -1430,6 +1452,11 @@ class Input extends KeyAdapter
 							Obj.setDeadScreen(false);
 						Obj.setMenuType(1);
 						Obj.setBorderColor(1.0);
+						try {
+							updateInfo();
+						} catch (IOException ex) {
+							throw new RuntimeException(ex);
+						}
 						System.out.println("After reset space: " + Arrays.toString(Obj.getX()));
 						System.out.println("From replay : " + Obj.fromReplay);
 					}
@@ -1480,8 +1507,12 @@ class Input extends KeyAdapter
 	}
 	static public void updateInfo() throws IOException {
 		info.clear();
+		poolInfo.clear();
 		if (!displayingInfo) {
 			return;
+		}
+		if (Space.poolMode) {
+			poolInfo.addAll(BoardPoolManager.getPoolInfoLines(Obj.space));
 		}
 		System.out.println("Updating info");
 		Move m = Input.getMove2(Input.namer(Obj.space));
@@ -1630,25 +1661,15 @@ class Space
 	}
 	boolean canMove(int m)
 	{
-		int[] spaceO = space.clone();
-		int[] am = new int[9];
-		if (m == 0)
-			am = new Space(space.clone()).left();
-		if (m == 1)
-			am = new Space(space.clone()).up();
-		if (m == 2)
-			am = new Space(space.clone()).right();
-		if (m == 3)
-			am = new Space(space.clone()).down();
-//		System.out.println("finished checking");
-		space = spaceO.clone();
-		if (arrEq(am,space))
-		{
-//			System.out.println("cannot move");
+		int keyCode;
+		if (m >= 0 && m <= 3)
+			keyCode = 37 + m;
+		else if (m >= 37 && m <= 40)
+			keyCode = m;
+		else
 			return false;
-		}
-//		System.out.println("Can move");
-		return true;
+		int[] am = makeMove(keyCode).space;
+		return !arrEq(am, space);
 	}
 	int[] right()
 	{
