@@ -29,6 +29,7 @@ public class BoardPool {
     static final int MASTERY_STREAK = 10;
     static final double MIN_POOL_PROB = 1e-20;
     static final double DP_RANDOM_GAMMA = 10.0;
+    static final double NONTRIVIAL_RATIO = 0.99;
 
     final String tableName;
     final boolean playing6561;
@@ -37,26 +38,35 @@ public class BoardPool {
     final double prevProb;
     final long rootCanon;
     final int startLayer;
+    final int poolStartLayer;
+    final int startEntryLayer;
     final int targetLayer;
+    final boolean hasCustomRange;
     final HashMap<Long, BigInteger> lineCounts;
 
     final int nPoolNodes;
     final long[] poolCanons;
     final int[] poolLayers;
+    final double[] poolReaches;
+    final int[] startBoardIndices;
     final int[][][] poolMoveChildren;
     final HashMap<Long, Integer> canonToPoolIdx;
     final HashSet<Long> prevPoolCanons;
     final boolean[] isNewBoard;
+    final boolean[] isNontrivial;
     final int totalNewBoards;
+    final int totalDecisionBoards;
+    final int totalNontrivialBoards;
     final int[] streaks;
     final double[] dp;
     final double[] dpCount;
 
     BoardPool(String tableName, boolean playing6561, double spawnRate, double targetProb, double prevProb,
-              long rootCanon, int startLayer, int targetLayer, HashMap<Long, BigInteger> lineCounts,
-              long[] poolCanons, int[] poolLayers, int[][][] poolMoveChildren,
-              HashMap<Long, Integer> canonToPoolIdx, HashSet<Long> prevPoolCanons,
-              boolean[] isNewBoard, int totalNewBoards, int[] streaks) {
+              long rootCanon, int startLayer, int poolStartLayer, int startEntryLayer, int targetLayer,
+              boolean hasCustomRange, HashMap<Long, BigInteger> lineCounts,
+              long[] poolCanons, int[] poolLayers, double[] poolReaches, int[] startBoardIndices,
+              int[][][] poolMoveChildren, HashMap<Long, Integer> canonToPoolIdx, HashSet<Long> prevPoolCanons,
+              boolean[] isNewBoard, boolean[] isNontrivial, int totalNewBoards, int[] streaks) {
         this.tableName = tableName;
         this.playing6561 = playing6561;
         this.spawnRate = spawnRate;
@@ -64,26 +74,85 @@ public class BoardPool {
         this.prevProb = prevProb;
         this.rootCanon = rootCanon;
         this.startLayer = startLayer;
+        this.poolStartLayer = poolStartLayer;
+        this.startEntryLayer = startEntryLayer;
         this.targetLayer = targetLayer;
+        this.hasCustomRange = hasCustomRange;
         this.lineCounts = lineCounts;
         this.nPoolNodes = poolCanons.length;
         this.poolCanons = poolCanons;
         this.poolLayers = poolLayers;
+        this.poolReaches = poolReaches;
+        this.startBoardIndices = startBoardIndices;
         this.poolMoveChildren = poolMoveChildren;
         this.canonToPoolIdx = canonToPoolIdx;
         this.prevPoolCanons = prevPoolCanons;
         this.isNewBoard = isNewBoard;
+        this.isNontrivial = isNontrivial;
         this.totalNewBoards = totalNewBoards;
+        int dec = 0;
+        int nt = 0;
+        for (int u = 0; u < nPoolNodes; u++) {
+            if (poolLayers[u] < targetLayer)
+                dec++;
+            if (isNontrivial[u])
+                nt++;
+        }
+        this.totalDecisionBoards = dec;
+        this.totalNontrivialBoards = nt;
         this.streaks = streaks;
         this.dp = new double[nPoolNodes];
         this.dpCount = new double[nPoolNodes];
     }
 
-    boolean matchesConfig(String tableName, boolean playing6561, double spawnRate, double targetProb) {
+    boolean matchesConfig(String tableName, boolean playing6561, double spawnRate,
+                          double targetProb, int poolStartLayer, int targetLayer) {
         return this.playing6561 == playing6561
+                && this.poolStartLayer == poolStartLayer
+                && this.targetLayer == targetLayer
                 && Double.compare(this.spawnRate, spawnRate) == 0
                 && Double.compare(this.targetProb, targetProb) == 0
                 && this.tableName.equals(tableName);
+    }
+
+    /**
+     * Selects a starting board from startEntryLayer weighted by its reachability importance
+     * from the primary root, filtering to boards with unmastered downstream nodes (dp > 0)
+     * until all start subtrees are mastered.
+     */
+    long selectStartBoardCanon() {
+        if (startEntryLayer <= startLayer || startBoardIndices.length == 0)
+            return rootCanon;
+
+        double totalW = 0.0;
+        for (int idx : startBoardIndices) {
+            if (dp[idx] > 0.0)
+                totalW += Math.max(0.0, poolReaches[idx]);
+        }
+        boolean useOnlyUnmastered = totalW > 0.0;
+        if (!useOnlyUnmastered) {
+            for (int idx : startBoardIndices)
+                totalW += Math.max(0.0, poolReaches[idx]);
+        }
+
+        ThreadLocalRandom rng = ThreadLocalRandom.current();
+        if (totalW <= 0.0) {
+            int pick = startBoardIndices[rng.nextInt(startBoardIndices.length)];
+            return poolCanons[pick];
+        }
+
+        double r = rng.nextDouble() * totalW;
+        double acc = 0.0;
+        int fallback = startBoardIndices[startBoardIndices.length - 1];
+        for (int idx : startBoardIndices) {
+            if (useOnlyUnmastered && dp[idx] <= 0.0)
+                continue;
+            fallback = idx;
+            acc += Math.max(0.0, poolReaches[idx]);
+            if (r <= acc)
+                return poolCanons[idx];
+        }
+        return poolCanons[fallback];
     }
 
     boolean containsPosition(long canon, int layer) {
@@ -106,6 +175,15 @@ public class BoardPool {
         int mastered = 0;
         for (int u = 0; u < nPoolNodes; u++) {
             if (isNewBoard[u] && streaks[u] >= MASTERY_STREAK)
+                mastered++;
+        }
+        return mastered;
+    }
+
+    int getNontrivialMasteredCount() {
+        int mastered = 0;
+        for (int u = 0; u < nPoolNodes; u++) {
+            if (isNontrivial[u] && (!isNewBoard[u] || streaks[u] >= MASTERY_STREAK))
                 mastered++;
         }
         return mastered;
@@ -223,22 +301,36 @@ class BoardPoolManager {
         int base = Input.playing6561 ? 3 : 2;
         int tileSum = primaryStartLayer * base;
         int nextMultipleSum = ((tileSum / 512) + 1) * 512;
-        int targetLayer = Math.max(primaryStartLayer + 1, nextMultipleSum / base);
+        int lowLayer = (Space.poolLowSum > 0)
+                ? Math.max(primaryStartLayer, Space.poolLowSum / base)
+                : primaryStartLayer;
+        int targetLayer = (Space.poolHighSum > 0)
+                ? Math.max(lowLayer + 1, Space.poolHighSum / base)
+                : Math.max(lowLayer + 1, nextMultipleSum / base);
+        boolean hasCustomRange = (lowLayer > primaryStartLayer) || (Space.poolHighSum > 0);
 
         if (activePool == null
-                || !activePool.matchesConfig(Input.tableName, Input.playing6561, Input.spawnRate, Space.poolProb)) {
-            activePool = buildPool(primaryRootCanon, primaryStartLayer, targetLayer);
+                || !activePool.matchesConfig(Input.tableName, Input.playing6561, Input.spawnRate,
+                        Space.poolProb, lowLayer, targetLayer)) {
+            activePool = buildPool(primaryRootCanon, primaryStartLayer, lowLayer, targetLayer, hasCustomRange);
         }
 
         fellBackToLearny = false;
         runNewHits = 0;
         runNewMistakes = 0;
-        runCountsForMastery = (activePool != null
+        boolean isPrimaryRun = (activePool != null
                 && canon == primaryRootCanon
                 && startLayer == primaryStartLayer);
+        runCountsForMastery = isPrimaryRun;
 
-        if (activePool != null)
+        if (activePool != null) {
             activePool.recomputeDp();
+            if (isPrimaryRun && activePool.startEntryLayer > activePool.startLayer) {
+                long chosenStartCanon = activePool.selectStartBoardCanon();
+                for (int i = 0; i < 9; i++)
+                    spaces[i] = (int) ((chosenStartCanon >>> (4 * i)) & 0xFL);
+            }
+        }
     }
 
     /**
@@ -425,29 +517,40 @@ class BoardPoolManager {
         int idx = pool.getPoolIdx(curCanon);
         int maxLeftOnLine = (fellBackToLearny || curLayer >= pool.targetLayer) ? 0 : pool.getRemainingMaxNew(curCanon);
 
-        String line1 = String.format(Locale.US, "Pool %s: %d/%d mastered (%.1f%%) | Left: %d",
-                formatProb(pool.targetProb), mastered, totalNew, pctMastered, left);
+        int totalPool = pool.totalDecisionBoards;
+        int overallMastered = (totalPool - totalNew) + mastered;
+        int ntTotal = pool.totalNontrivialBoards;
+        int ntMastered = pool.getNontrivialMasteredCount();
+
+        int base = pool.playing6561 ? 3 : 2;
+        String rangeTag = pool.hasCustomRange
+                ? String.format(Locale.US, " [%d-%d]", pool.startEntryLayer * base, pool.targetLayer * base)
+                : "";
+        String line1 = String.format(Locale.US, "Pool %s%s: %d/%d mastered (%.1f%%) | Left: %d",
+                formatProb(pool.targetProb), rangeTag, mastered, totalNew, pctMastered, left);
         String line2 = String.format(Locale.US, "Reps: %d/%d (%.1f%%) | Run new: %d | Max left: %d",
                 reps, maxReps, pctReps, runNewHits, maxLeftOnLine);
         String line3;
         if (!runCountsForMastery) {
-            line3 = "Status: Practice board (streaks paused)";
+            line3 = "Status: Practice (paused)";
         } else if (fellBackToLearny) {
-            line3 = "Status: Learny fallback (mistake made)";
+            line3 = "Status: Learny fallback";
         } else if (curLayer >= pool.targetLayer) {
-            line3 = "Board: Past target sum (learny)";
+            line3 = "Board: Past target";
         } else if (idx >= 0 && pool.isNewBoard[idx]) {
             int st = pool.streaks[idx];
             if (st >= BoardPool.MASTERY_STREAK) {
-                line3 = String.format(Locale.US, "Board: NEW - MASTERED (%d/%d)", st, BoardPool.MASTERY_STREAK);
+                line3 = String.format(Locale.US, "Board: NEW (%d/%d*)", st, BoardPool.MASTERY_STREAK);
             } else {
-                line3 = String.format(Locale.US, "Board: NEW (streak %d/%d)", st, BoardPool.MASTERY_STREAK);
+                line3 = String.format(Locale.US, "Board: NEW (%d/%d)", st, BoardPool.MASTERY_STREAK);
             }
         } else if (pool.prevPoolCanons.contains(curCanon)) {
             line3 = "Board: OLD (prev pool)";
         } else {
-            line3 = "Board: Off-pool (learny)";
+            line3 = "Board: Off-pool";
         }
+        line3 = line3 + String.format(Locale.US, " | Tot: %d/%d | NT: %d/%d",
+                overallMastered, totalPool, ntMastered, ntTotal);
         return List.of(line1, line2, line3);
     }
 
@@ -467,7 +570,8 @@ class BoardPoolManager {
     }
 
     private static SavedProgress tryLoadMatchingProgress(String tableName, boolean playing6561, double spawnRate,
-                                                         long rootCanon, int startLayer, int targetLayer, double curProb) {
+                                                         long rootCanon, int startLayer, int lowLayer,
+                                                         int targetLayer, double curProb) {
         File file = getProgressFile();
         if (!file.exists())
             return null;
@@ -479,6 +583,7 @@ class BoardPoolManager {
             String fSpawnRate = null;
             String fRoot = null;
             String fStart = null;
+            String fLow = null;
             String fTarget = null;
             String fCurProb = null;
             String fPrevProb = null;
@@ -491,12 +596,15 @@ class BoardPoolManager {
                 if (line.isEmpty())
                     continue;
                 if (line.equals("[PREV_POOL]")) {
+                    int parsedStart = fStart != null ? Integer.parseInt(fStart) : -1;
+                    int parsedLow = fLow != null ? Integer.parseInt(fLow) : parsedStart;
                     if (!"1".equals(version)
                             || !tableName.equals(fTable)
                             || !Boolean.toString(playing6561).equals(fPlaying)
                             || fSpawnRate == null || Math.abs(Double.parseDouble(fSpawnRate) - spawnRate) > 1e-12
                             || fRoot == null || Long.parseLong(fRoot) != rootCanon
-                            || fStart == null || Integer.parseInt(fStart) != startLayer
+                            || fStart == null || parsedStart != startLayer
+                            || parsedLow != lowLayer
                             || fTarget == null || Integer.parseInt(fTarget) != targetLayer
                             || fCurProb == null || Math.abs(Double.parseDouble(fCurProb) - curProb) > Math.max(1e-300, Math.abs(curProb) * 1e-12)
                             || fPrevProb == null) {
@@ -524,6 +632,7 @@ class BoardPoolManager {
                         case "spawnRate" -> fSpawnRate = v;
                         case "rootCanon" -> fRoot = v;
                         case "startLayer" -> fStart = v;
+                        case "lowLayer" -> fLow = v;
                         case "targetLayer" -> fTarget = v;
                         case "curProb" -> fCurProb = v;
                         case "prevProb" -> fPrevProb = v;
@@ -557,6 +666,7 @@ class BoardPoolManager {
             bw.write("spawnRate=" + Double.toString(pool.spawnRate) + "\n");
             bw.write("rootCanon=" + Long.toString(pool.rootCanon) + "\n");
             bw.write("startLayer=" + Integer.toString(pool.startLayer) + "\n");
+            bw.write("lowLayer=" + Integer.toString(pool.poolStartLayer) + "\n");
             bw.write("targetLayer=" + Integer.toString(pool.targetLayer) + "\n");
             bw.write("curProb=" + Double.toString(pool.targetProb) + "\n");
             bw.write("prevProb=" + Double.toString(pool.prevProb) + "\n");
@@ -593,6 +703,7 @@ class BoardPoolManager {
         long canon;
         int layer;
         double reach;
+        boolean nontrivial;
         int[] childIds;
         double[] childWeights;
         int[][] moveChildIds;
@@ -604,6 +715,7 @@ class BoardPoolManager {
 
     private static class BestMoveResult {
         double sr;
+        boolean nontrivial;
         long[] canons;
         int[] layers;
         double[] weights;
@@ -648,7 +760,7 @@ class BoardPoolManager {
         return inPool;
     }
 
-    private static BoardPool buildPool(long rootCanon, int startLayer, int targetLayer) {
+    private static BoardPool buildPool(long rootCanon, int startLayer, int lowLayer, int targetLayer, boolean hasCustomRange) {
         long t0 = System.currentTimeMillis();
         int sv2Delta = Input.playing6561 ? 3 : 2;
         int maxNeededLayer = Math.min(1024, targetLayer + sv2Delta);
@@ -709,6 +821,7 @@ class BoardPoolManager {
                             nd.childWeights = res.weights;
                             nd.moveChildCanons = res.moveCanons;
                             nd.moveChildLayers = res.moveLayers;
+                            nd.nontrivial = res.nontrivial;
                         }
                         return null;
                     });
@@ -795,12 +908,46 @@ class BoardPoolManager {
             }
 
             HashMap<Long, BigInteger> poolNodes = new HashMap<>();
+            int startEntryLayer = targetLayer;
+            for (Node nd : nodesByLayer) {
+                if (curInPool[nd.id] && nd.layer >= lowLayer && nd.layer < targetLayer) {
+                    startEntryLayer = nd.layer;
+                    break;
+                }
+            }
+            if (startEntryLayer >= targetLayer)
+                startEntryLayer = lowLayer;
+
+            boolean[] inRange = new boolean[nNodes];
+            if (lowLayer <= startLayer) {
+                for (int id = 0; id < nNodes; id++)
+                    inRange[id] = curInPool[id];
+                startEntryLayer = startLayer;
+            } else {
+                for (Node nd : nodesByLayer) {
+                    if (!curInPool[nd.id])
+                        continue;
+                    if (nd.layer == startEntryLayer) {
+                        inRange[nd.id] = true;
+                    }
+                    if (inRange[nd.id] && nd.layer < targetLayer && nd.childIds != null) {
+                        for (int cid : nd.childIds) {
+                            if (curInPool[cid])
+                                inRange[cid] = true;
+                        }
+                    }
+                }
+            }
+
             int[] dagIdToPoolIdx = new int[nNodes];
             Arrays.fill(dagIdToPoolIdx, -1);
             int nPoolNodes = 0;
+            int nStartBoards = 0;
             for (Node nd : nodesByLayer) {
-                if (curInPool[nd.id]) {
+                if (inRange[nd.id]) {
                     dagIdToPoolIdx[nd.id] = nPoolNodes++;
+                    if (nd.layer == startEntryLayer)
+                        nStartBoards++;
                     if (lines[nd.id] != null && lines[nd.id].signum() > 0)
                         poolNodes.put(nd.canon, lines[nd.id]);
                 }
@@ -808,7 +955,7 @@ class BoardPoolManager {
 
             SavedProgress loaded = tryLoadMatchingProgress(
                     Input.tableName, Input.playing6561, Input.spawnRate,
-                    rootCanon, startLayer, targetLayer, Space.poolProb);
+                    rootCanon, startLayer, lowLayer, targetLayer, Space.poolProb);
 
             double prevProb;
             HashSet<Long> prevPoolCanons;
@@ -825,17 +972,22 @@ class BoardPoolManager {
                     boolean[] prevMask = computePrunedMask(nodesByLayer, sortedReaches, prevProb,
                             maxPossibleStay, targetLayer, prevStay, null);
                     for (int id = 0; id < nNodes; id++) {
-                        if (prevMask[id])
-                            prevPoolCanons.add(allNodes.get(id).canon);
+                        Node nd = allNodes.get(id);
+                        if (prevMask[id] && inRange[id] && nd.layer >= startEntryLayer)
+                            prevPoolCanons.add(nd.canon);
                     }
                 }
             }
 
             long[] poolCanons = new long[nPoolNodes];
             int[] poolLayers = new int[nPoolNodes];
+            double[] poolReaches = new double[nPoolNodes];
+            int[] startBoardIndices = new int[nStartBoards];
+            int startBoardPos = 0;
             int[][][] poolMoveChildren = new int[nPoolNodes][][];
             HashMap<Long, Integer> canonToPoolIdx = new HashMap<>(nPoolNodes * 2);
             boolean[] isNewBoard = new boolean[nPoolNodes];
+            boolean[] isNontrivial = new boolean[nPoolNodes];
             int[] streaks = new int[nPoolNodes];
             int totalNewBoards = 0;
 
@@ -845,7 +997,11 @@ class BoardPoolManager {
                     continue;
                 poolCanons[pIdx] = nd.canon;
                 poolLayers[pIdx] = nd.layer;
+                poolReaches[pIdx] = nd.reach;
+                if (nd.layer == startEntryLayer)
+                    startBoardIndices[startBoardPos++] = pIdx;
                 canonToPoolIdx.put(nd.canon, pIdx);
+                isNontrivial[pIdx] = nd.layer < targetLayer && nd.nontrivial;
                 boolean isNew = nd.layer < targetLayer && !prevPoolCanons.contains(nd.canon);
                 isNewBoard[pIdx] = isNew;
                 if (isNew) {
@@ -879,16 +1035,16 @@ class BoardPoolManager {
 
             BoardPool built = new BoardPool(
                     Input.tableName, Input.playing6561, Input.spawnRate, Space.poolProb, prevProb,
-                    rootCanon, startLayer, targetLayer, poolNodes,
-                    poolCanons, poolLayers, poolMoveChildren,
-                    canonToPoolIdx, prevPoolCanons, isNewBoard, totalNewBoards, streaks);
+                    rootCanon, startLayer, lowLayer, startEntryLayer, targetLayer, hasCustomRange, poolNodes,
+                    poolCanons, poolLayers, poolReaches, startBoardIndices, poolMoveChildren,
+                    canonToPoolIdx, prevPoolCanons, isNewBoard, isNontrivial, totalNewBoards, streaks);
             built.recomputeDp();
 
             if (loaded == null)
                 saveProgress(built);
 
-            System.out.printf("Spawn pool built in %d ms: %d / %d boards, %d new (prev=%s), %d/%d mastered, stayProb=%s (target=%s)%n",
-                    System.currentTimeMillis() - t0, nPoolNodes, nNodes, totalNewBoards,
+            System.out.printf("Spawn pool built in %d ms: %d / %d boards (startL=%d..%d, %d starts), %d new (prev=%s), %d/%d mastered, stayProb=%s (target=%s)%n",
+                    System.currentTimeMillis() - t0, nPoolNodes, nNodes, startEntryLayer, targetLayer, nStartBoards, totalNewBoards,
                     formatProb(prevProb), built.getMasteredCount(), totalNewBoards,
                     finalStay < 1e-4 ? String.format("%.3e", finalStay) : String.format("%.7f", finalStay),
                     formatProb(Space.poolProb));
@@ -1003,10 +1159,15 @@ class BoardPoolManager {
 
         double optThreshold = bestSr * (1.0 - 1e-14);
         int optCount = 0;
+        double bestSuboptSr = 0.0;
         for (int mv = 0; mv < 4; mv++) {
-            if (mvRates[mv] >= optThreshold)
+            if (mvRates[mv] >= optThreshold) {
                 optCount++;
+            } else if (mvRates[mv] > bestSuboptSr) {
+                bestSuboptSr = mvRates[mv];
+            }
         }
+        res.nontrivial = bestSuboptSr > bestSr * BoardPool.NONTRIVIAL_RATIO;
 
         res.moveCanons = new long[optCount][];
         res.moveLayers = new int[optCount][];
