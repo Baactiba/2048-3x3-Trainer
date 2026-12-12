@@ -1026,9 +1026,13 @@ class Input extends KeyAdapter
 		Space.twosOnly = false;
 		Space.poolMode = false;
 		Space.poolProb = -1.0;
+		Space.poolLowSum = -1;
+		Space.poolHighSum = -1;
 		String algToken = fileIn.next();
+		String[] algParts = algToken.split("_");
+		String algBase = algParts[0];
 		try {
-			switch (Integer.parseInt(algToken)) {
+			switch (Integer.parseInt(algBase)) {
 				case 1:
 					Space.learny = true;
 					break;
@@ -1042,11 +1046,24 @@ class Input extends KeyAdapter
 					break;
 			}
 		} catch (NumberFormatException e) {
-			double p = Double.parseDouble(algToken);
+			double p = Double.parseDouble(algBase);
 			if (p > 0.0 && p < 1.0) {
 				Space.poolMode = true;
 				Space.poolProb = p;
 				Space.learny = true;
+				for (int idxPart = 1; idxPart < algParts.length; idxPart++) {
+					String part = algParts[idxPart];
+					if (part.length() < 2)
+						continue;
+					char tag = Character.toUpperCase(part.charAt(0));
+					try {
+						int val = Integer.parseInt(part.substring(1));
+						if (tag == 'L' && val > 0)
+							Space.poolLowSum = val;
+						else if (tag == 'H' && val > 0)
+							Space.poolHighSum = val;
+					} catch (NumberFormatException ignored) {}
+				}
 			} else if (p >= 1.0) {
 				Space.learny = true;
 			}
@@ -1990,6 +2007,8 @@ class Space
 	static boolean blunderBot = false;
 	static boolean poolMode = false;
 	static double poolProb = -1.0;
+	static int poolLowSum = -1;
+	static int poolHighSum = -1;
 	static boolean buildingInitialBoard = false;
 	static public int[] spawn(int[] space)
 	{
