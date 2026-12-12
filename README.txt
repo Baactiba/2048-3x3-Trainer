@@ -66,7 +66,7 @@ Algorithm 0 (Normal): What you're used to.
 Algorithm 1 (Learny): Gives spawns according to a successful run's chance of having each spawn. Cannot force the player into a 0%.
 Algorithm 2 (BigBrother): Gives you the worst spawn that isn't a 0%.
 Algorithm 3 (TwosOnly): Destroys the universe. Wtf did you think?
-Algorithm 0.0000... - 0.999999 (Pool): Used for mastery. Gives you the boards required to get to the next 512 the specified proportion of the time. Check progress on the current pool of boards with Info (I), and double the number every time you master a pool. I recommend starting on 1e-20 (0.00000000000000000001).
+Algorithm 0.0000... - 0.999999 (Pool): Used for mastery. Gives you the boards required to get to the next 512 the specified proportion of the time. Check progress on the current pool of boards with Info (I), and double the number every time you master a pool. I recommend starting on 1e-20 (0.00000000000000000001). You can also do something like 0.0000000000000000001_640_768 to only play the pool between two sums.
 
 YellowThreshold, OrangeThreshold, RedThreshold: Decimals representing what move accuracy you need to get under for the border to flash a certain color.
 
